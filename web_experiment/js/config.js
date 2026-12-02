@@ -79,6 +79,8 @@ export const CONFIG = {
     handCrop: true,           // detect hands on an upscaled crop around the body (helps small/far signers)
     handCropScale: 4.0,       // crop side = handCropScale x shoulder width
     handCropSize: 512,
+    saveWorld: true,          // also save 3D world landmarks (metres) for pose and hands: better handshape and
+                              // orientation measures, about twice the data-file size
   },
 
   // ---- Similarity (js/similarity.js) ----

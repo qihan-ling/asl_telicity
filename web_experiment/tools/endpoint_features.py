@@ -42,6 +42,22 @@ hands). All are magnitudes, so mirrored imitation is measured the same as direct
   dur_active_ms time inside the sign during which the hand is moving (speed >= move_frac x peak speed); pauses
                 and holds do not count
   path       total wrist path length in the sign (shoulder widths)
+Added Dec 2 (3D and decomposed change measures; same beginning/end phases):
+  d_shape3d  handshape change measured in the hand's own 3D frame (wrist origin, axes from the palm), so turning
+             the same handshape does not count as a handshape change (d_shape uses the 2D image and does)
+  d_aperture change in finger spread: mean distance between the 5 fingertips, in hand sizes
+  d_curl     change in finger curl: per finger, tip-to-base distance / finger length (1 = straight); mean |change|
+             over the 5 fingers
+  d_bend     change in wrist bend: angle between the palm normal and the forearm (elbow -> wrist), degrees
+  d_twist    forearm twist (pronation/supination): rotation of the palm normal around the forearm axis, degrees
+  d_side     |sideways change| of the wrist; d_vert vertical change, positive = ends higher; d_depth |change in
+             depth| (toward/away from the camera; MediaPipe depth is noisy, interpret with care); shoulder widths
+  region_start / region_end  major body region of the wrist (head / torso / lower) in each phase; region_change 1/0
+Hand size = wrist -> middle-finger base (3D). With --world auto and data recorded with world landmarks
+(mediapipe.saveWorld), handshape and orientation are computed from the metric 3D landmarks instead.
+--phases stroke: the beginning phase is the stroke_frames frames just before the first speed peak's stroke starts
+(speed below flat_frac x that peak), the end phase the frames just after the last peak's stroke settles. Falls back
+to thirds when there is no clear stroke.
 Handshape and orientation use only frames in which the hand was tracked. If the beginning or end phase has no
 tracked hand, the tracked frames nearest the start / end of the sign are used instead (shape_fallback).
 
@@ -72,10 +88,20 @@ P = dict(
     stroke_frac=0.25,    # strokes: a direction reversal counts if the excursion is at least this fraction of the range...
     stroke_min_pos=0.08, # ...and at least this far (shoulder widths) for the wrist position
     stroke_min_ori=20.0, # ...or this many degrees for the palm orientation
+    phases="thirds",     # 'thirds' (beginning / end third of the sign) or 'stroke' (just before the first stroke
+                         # starts / just after the last stroke settles); set with --phases
+    stroke_frames=4,     # (phases='stroke') frames in each endpoint phase (4 frames = 160 ms at 25 fps)
+    region_low=0.95,     # major body regions (wrist height, shoulder widths below the shoulder line): head above the
+                         # chin line (halfway between nose and shoulders), torso down to region_low (= bottom of
+                         # signing space), below = lower
+    min_elbow_vis=0.5,   # forearm direction needs an elbow at least this visible
+    world="never",       # 'auto': use 3D world landmarks (metres) for handshape/orientation when a sequence has them;
+                         # 'never': image landmarks (the model references have none until precompute is re-run)
     fallback_frames=5,   # handshape/orientation: if a phase has no tracked hand, use up to this many tracked frames
                          # nearest the start / end of the sign instead (shape_fallback = yes)
 )
-FEATS = ["d_pos", "d_shape", "d_ori", "end_decel", "decel_ms", "n_peaks", "n_strokes", "dur_ms", "dur_core_ms", "dur_active_ms", "path"]
+NEW3D = ["d_shape3d", "d_aperture", "d_curl", "d_bend", "d_twist", "d_side", "d_vert", "d_depth", "region_change"]
+FEATS = ["d_pos", "d_shape", "d_ori", *NEW3D, "end_decel", "decel_ms", "n_peaks", "n_strokes", "dur_ms", "dur_core_ms", "dur_active_ms", "path"]
 # Telicity index: mean of these features, each z-scored on the 12 model signs and signed so that
 # higher = more telic-like (more change, more abrupt stop, fewer peaks, shorter movement).
 INDEX_SIGNS = {"d_pos": 1, "d_shape": 1, "d_ori": 1, "end_decel": 1, "n_peaks": -1, "dur_ms": -1}
@@ -101,6 +127,12 @@ def prepare(frames, aspect):
     shape = {s: np.full((n, 20, 2), np.nan) for s in "LR"}
     normal = {s: np.full((n, 3), np.nan) for s in "LR"}
     rel = {s: np.zeros(n, bool) for s in "LR"}
+    ex = {s: dict(shape3d=np.full((n, 20, 3), np.nan), aperture=np.full(n, np.nan), ext=np.full((n, 5), np.nan),
+                  normal3=np.full((n, 3), np.nan), forearm=np.full((n, 3), np.nan), z=np.full(n, np.nan)) for s in "LR"}
+    nose = np.full(n, np.nan)
+    world_ok = all(("pose_world" in f and f.get("pose_world")) or not f.get("pose") for f in frames) and \
+        any(f.get("pose_world") for f in frames)
+    use_world = P["world"] == "auto" and world_ok
     draw = []
     for i, f in enumerate(frames):
         p = f.get("pose")
@@ -111,12 +143,25 @@ def prepare(frames, aspect):
         cy = (p[L_SH][1] + p[R_SH][1]) / 2
         g = lambda q: np.array([(q[0] * aspect - cx) / S, (q[1] - cy) / S])
         d = {"p": [[round(v, 3) for v in g(p[j])] for j in DRAW_POSE]}
+        nose[i] = g(p[0])[1]
+        pw = f.get("pose_world") if use_world else None
+        zc = ((p[L_SH][2] or 0) + (p[R_SH][2] or 0)) / 2
         for s, wi, hk in (("L", L_WR, "left_hand"), ("R", R_WR, "right_hand")):
             w = g(p[wi])
             h = f.get(hk)
             good_hand = bool(h) and np.linalg.norm(g(h[0]) - w) <= P["hand_near"]
             vis = p[wi][3] if len(p[wi]) > 3 and p[wi][3] is not None else 1.0
             wr[s][i] = w
+            el = L_EL if s == "L" else R_EL
+            if pw:                     # forearm (elbow -> wrist) and wrist depth in metres
+                fa = np.array(pw[wi]) - np.array(pw[el])
+                ex[s]["z"][i] = (pw[wi][2] - (pw[L_SH][2] + pw[R_SH][2]) / 2) / max(1e-6, math.hypot(pw[L_SH][0] - pw[R_SH][0], pw[L_SH][1] - pw[R_SH][1]))
+            else:                      # image units (x, z scaled by the aspect ratio)
+                fa = np.array([(p[wi][0] - p[el][0]) * aspect, p[wi][1] - p[el][1], ((p[wi][2] or 0) - (p[el][2] or 0)) * aspect])
+                ex[s]["z"][i] = ((p[wi][2] or 0) - zc) * aspect / S
+            ev = p[el][3] if len(p[el]) > 3 and p[el][3] is not None else 1.0
+            if ev >= P["min_elbow_vis"] and np.linalg.norm(fa) > 0:
+                ex[s]["forearm"][i] = fa / np.linalg.norm(fa)
             if good_hand or vis >= P["min_vis"]:
                 rel[s][i] = True      # reliable frame (used only to decide which hand can be the signing hand)
             if not good_hand:
@@ -131,6 +176,11 @@ def prepare(frames, aspect):
             nn = np.linalg.norm(nv)
             if nn > 0:
                 normal[s][i] = nv / nn
+            hw = f.get(hk + "_world") if use_world else None
+            H3 = np.array(hw, float) if hw else H        # 3D hand: metres (world) or image units
+            local = hand_local(H3)
+            if local is not None:
+                ex[s]["shape3d"][i], ex[s]["aperture"][i], ex[s]["ext"][i], ex[s]["normal3"][i] = local
         draw.append(d)
     for s in "LR":  # fill frames without pose by interpolation, then smooth
         x = wr[s]
@@ -139,8 +189,40 @@ def prepare(frames, aspect):
             for k in range(2):
                 x[:, k] = np.interp(np.arange(n), np.flatnonzero(ok), x[ok, k])
         wr[s] = medfilt(x, P["smooth"])
+    for s in "LR":
+        ex[s]["z"] = medfilt(ex[s]["z"][:, None], P["smooth"])[:, 0]
     reliable = {s: float(rel[s].mean()) if n else 0.0 for s in "LR"}
-    return t, wr, shape, normal, draw, reliable
+    ex["nose"], ex["world"] = nose, use_world
+    return t, wr, shape, normal, draw, reliable, ex
+
+
+TIPS, BASES = [4, 8, 12, 16, 20], [1, 5, 9, 13, 17]
+
+
+def hand_local(H):
+    """Rotation-free hand description from 21 3D points: joints in the hand's own frame (origin wrist, u = wrist ->
+    middle-finger base, n = palm normal, v = n x u) in hand sizes; aperture (mean fingertip distance, hand sizes);
+    per-finger extension (tip-to-base distance / finger length); palm normal."""
+    size = np.linalg.norm(H[9] - H[0])
+    if not np.isfinite(size) or size < 1e-6:
+        return None
+    u = (H[9] - H[0]) / size
+    nv = np.cross(H[5] - H[0], H[17] - H[0])
+    if np.linalg.norm(nv) < 1e-9:
+        return None
+    nv = nv / np.linalg.norm(nv)
+    vv = np.cross(nv, u)
+    vv = vv / (np.linalg.norm(vv) or 1)
+    nv = np.cross(u, vv)
+    R = np.stack([u, vv, nv])
+    loc = (H[1:] - H[0]) @ R.T / size
+    tips = H[TIPS]
+    aperture = np.mean([np.linalg.norm(tips[a] - tips[b]) for a in range(5) for b in range(a + 1, 5)]) / size
+    ext = []
+    for b, tp in zip(BASES, TIPS):
+        seg = sum(np.linalg.norm(H[j + 1] - H[j]) for j in range(b, tp))
+        ext.append(np.linalg.norm(H[tp] - H[b]) / seg if seg > 0 else np.nan)
+    return loc, aperture, np.array(ext), nv
 
 
 def speed(t, x):
@@ -281,8 +363,13 @@ def sign_window(t, wr, reliable=None):
     return on, off, dom, act, H
 
 
-def hand_features(t, x, shp, nrm, w0, w1, ia=None, ib=None):
-    """ia..ib: interior (without lift/drop ramps) used for peak speed, peaks and deceleration."""
+def region_of(y, chin):
+    return "head" if y < chin else ("torso" if y < P["region_low"] else "lower")
+
+
+def hand_features(t, x, shp, nrm, w0, w1, ia=None, ib=None, ex=None, nose=None):
+    """ia..ib: interior (without lift/drop ramps) used for peak speed, peaks and deceleration.
+    ex: extra per-frame arrays for this hand from prepare() (3D handshape, forearm, depth)."""
     v = speed(t, x)
     win = np.arange(w0, w1 + 1)
     if len(win) < 5:
@@ -298,6 +385,27 @@ def hand_features(t, x, shp, nrm, w0, w1, ia=None, ib=None):
     ph = P["phase_frac"] * (T1 - T0)
     first = win[t[win] <= T0 + ph]
     last = win[t[win] >= T1 - ph]
+    pk = [i for i in inner[1:-1] if v[i] >= v[i - 1] and v[i] >= v[i + 1] and v[i] > P["peak_frac"] * vpk]
+    peaks = []
+    for i in pk:  # merge peaks closer than 3 frames
+        if not peaks or i - peaks[-1] >= 3:
+            peaks.append(int(i))
+        elif v[i] > v[peaks[-1]]:
+            peaks[-1] = int(i)
+    phases_used = "thirds"
+    if P["phases"] == "stroke":
+        fp = peaks[0] if peaks else int(inner[np.argmax(v[inner])])
+        lp = peaks[-1] if peaks else fp
+        on = next((i for i in range(fp - 1, w0 - 1, -1) if v[i] <= P["flat_frac"] * v[fp]), w0)
+        st_ = next((i for i in range(lp + 1, w1 + 1) if v[i] <= P["flat_frac"] * v[lp]), w1)
+        K = P["stroke_frames"]
+        # K frames ending at the stroke onset / starting at the settle point, kept inside the sign
+        f0 = max(w0, on - K + 1)
+        l1 = min(w1, st_ + K - 1)
+        f2 = np.arange(f0, min(w1, f0 + K - 1, max(on, f0 + K - 1)) + 1)
+        l2 = np.arange(max(w0, min(st_, l1 - K + 1)), l1 + 1)
+        if len(f2) >= 2 and len(l2) >= 2 and l2[0] > f2[-1]:
+            first, last, phases_used = f2, l2, "stroke"
     d_pos = float(np.linalg.norm(x[last].mean(0) - x[first].mean(0)))
     tracked = [i for i in win if not np.isnan(shp[i, 0, 0])]
     half = (T0 + T1) / 2
@@ -314,13 +422,6 @@ def hand_features(t, x, shp, nrm, w0, w1, ia=None, ib=None):
     lo = [i for i in last if not np.isnan(nrm[i, 0])] or [i for i in win if not np.isnan(nrm[i, 0]) and t[i] >= half][-K:]
     na, nb = (mean_dir(nrm[fo]), mean_dir(nrm[lo])) if fo and lo else (None, None)
     d_ori = float(np.degrees(np.arccos(np.clip(na @ nb, -1, 1)))) if na is not None and nb is not None else float("nan")
-    pk = [i for i in inner[1:-1] if v[i] >= v[i - 1] and v[i] >= v[i + 1] and v[i] > P["peak_frac"] * vpk]
-    peaks = []
-    for i in pk:  # merge peaks closer than 3 frames
-        if not peaks or i - peaks[-1] >= 3:
-            peaks.append(int(i))
-        elif v[i] > v[peaks[-1]]:
-            peaks[-1] = int(i)
     # deceleration of the strongest stroke: highest speed peak -> first frame at the flat level
     hp = int(inner[np.argmax(v[inner])])
     thr = P["flat_frac"] * v[hp]
@@ -337,7 +438,8 @@ def hand_features(t, x, shp, nrm, w0, w1, ia=None, ib=None):
     dtf = np.diff(t, append=t[-1])                      # duration of each frame (ms)
     active = [i for i in win if v[i] >= P["move_frac"] * vpk]
     dur_active = float(sum(dtf[i] for i in active if i < w1))
-    feats = dict(d_pos=d_pos, d_shape=d_shape, d_ori=d_ori, end_decel=end_decel, decel_ms=decel_ms, n_peaks=len(peaks),
+    new = extra_change_features(t, x, first, last, win, half, ex, nose) if ex is not None else {}
+    feats = dict(d_pos=d_pos, d_shape=d_shape, d_ori=d_ori, **new, phases=phases_used, end_decel=end_decel, decel_ms=decel_ms, n_peaks=len(peaks),
                  n_strokes=n_strokes, dur_ms=float(T1 - T0), dur_core_ms=float(t[i1] - t[i0]),
                  dur_active_ms=dur_active, path=path, shape_frames_start=len(fs),
                  shape_frames_end=len(ls), shape_fallback=fallback)
@@ -348,9 +450,57 @@ def hand_features(t, x, shp, nrm, w0, w1, ia=None, ib=None):
     return feats, dbg
 
 
+def _pick(idx, ok, win, t, half, early):
+    """Frames of a phase with valid data; if none, the fallback_frames valid frames nearest that end of the sign."""
+    got = [i for i in idx if ok(i)]
+    if got:
+        return got
+    pool = [i for i in win if ok(i) and ((t[i] < half) if early else (t[i] >= half))]
+    return pool[:P["fallback_frames"]] if early else pool[-P["fallback_frames"]:]
+
+
+def _ang(a, b):
+    return float(np.degrees(np.arccos(np.clip(a @ b, -1, 1))))
+
+
+def extra_change_features(t, x, first, last, win, half, ex, nose):
+    nan = float("nan")
+    out = {}
+    s3 = ex["shape3d"]
+    has3 = lambda i: not np.isnan(s3[i, 0, 0])
+    fs, ls = _pick(first, has3, win, t, half, True), _pick(last, has3, win, t, half, False)
+    if fs and ls:
+        out["d_shape3d"] = float(np.mean(np.linalg.norm(s3[ls].mean(0) - s3[fs].mean(0), axis=1)))
+        out["d_aperture"] = float(abs(np.nanmean(ex["aperture"][ls]) - np.nanmean(ex["aperture"][fs])))
+        out["d_curl"] = float(np.nanmean(np.abs(np.nanmean(ex["ext"][ls], 0) - np.nanmean(ex["ext"][fs], 0))))
+    else:
+        out.update(d_shape3d=nan, d_aperture=nan, d_curl=nan)
+    N, F = ex["normal3"], ex["forearm"]
+    hasNF = lambda i: not np.isnan(N[i, 0]) and not np.isnan(F[i, 0])
+    fo, lo = _pick(first, hasNF, win, t, half, True), _pick(last, hasNF, win, t, half, False)
+    if fo and lo:
+        bend = lambda ii: float(np.mean([_ang(N[i], F[i]) for i in ii]))
+        out["d_bend"] = abs(bend(lo) - bend(fo))
+        Fm = mean_dir(F[fo + lo])
+        proj = lambda ii: mean_dir(np.array([N[i] - (N[i] @ Fm) * Fm for i in ii]))
+        a, b = proj(fo), proj(lo)
+        out["d_twist"] = _ang(a, b) if a is not None and b is not None else nan
+    else:
+        out.update(d_bend=nan, d_twist=nan)
+    dxy = x[last].mean(0) - x[first].mean(0)
+    out["d_side"], out["d_vert"] = float(abs(dxy[0])), float(-dxy[1])
+    z = ex["z"]
+    out["d_depth"] = float(abs(np.nanmean(z[last]) - np.nanmean(z[first])))
+    chin = float(np.nanmedian(nose[win])) / 2 if np.any(~np.isnan(nose[win])) else -0.35
+    reg = lambda ii: max(("head", "torso", "lower"), key=lambda r: sum(region_of(x[i, 1], chin) == r for i in ii))
+    out["region_start"], out["region_end"] = reg(first), reg(last)
+    out["region_change"] = int(out["region_start"] != out["region_end"])
+    return out
+
+
 def sequence_features(frames, aspect, window="sign"):
     """window='sign' (default; model and participants) or 'whole' (the whole recording)."""
-    t, wr, shape, normal, draw, reliable = prepare(frames, aspect)
+    t, wr, shape, normal, draw, reliable, ex = prepare(frames, aspect)
     n = len(t)
     sw = sign_window(t, wr, reliable)
     if sw is None:
@@ -360,7 +510,7 @@ def sequence_features(frames, aspect, window="sign"):
         on, off = 0, n - 1
     per, dbgs = {}, {}
     for s in act:
-        f, d = hand_features(t, wr[s], shape[s], normal[s], on, off, H[s]["ia"], H[s]["ib"])
+        f, d = hand_features(t, wr[s], shape[s], normal[s], on, off, H[s]["ia"], H[s]["ib"], ex[s], ex["nose"])
         if f:
             per[s], dbgs[s] = f, d
     if dom not in per:
@@ -372,7 +522,8 @@ def sequence_features(frames, aspect, window="sign"):
            "recording_ms": float(t[-1] - t[0]),
            "reliable_L": round(reliable["L"], 2), "reliable_R": round(reliable["R"], 2),
            "starts_low": bool(np.median(y[:E]) > P["space_y"]), "ends_low": bool(np.median(y[-E:]) > P["space_y"])}
-    for k in FEATS + ["shape_frames_start", "shape_frames_end", "shape_fallback"]:
+    out["landmarks"] = "world" if ex["world"] else "image"
+    for k in FEATS + ["shape_frames_start", "shape_frames_end", "shape_fallback", "phases", "region_start", "region_end"]:
         out[k] = per[dom][k]
     for k in FEATS:
         vals = [per[s][k] for s in per if not (isinstance(per[s][k], float) and math.isnan(per[s][k]))]
@@ -413,8 +564,14 @@ def main():
                     help="participants: 'sign' (default, same rule as the model) or 'whole' recording (comparison only)")
     ap.add_argument("--viewer", help="write an HTML visual-check page here")
     ap.add_argument("--include-practice", action="store_true")
+    ap.add_argument("--phases", choices=["thirds", "stroke"], default="thirds",
+                    help="beginning/end phases for change measures: thirds of the sign (default) or around the strokes")
+    ap.add_argument("--world", choices=["never", "auto"], default="never",
+                    help="'auto': use 3D world landmarks for handshape/orientation when a recording has them "
+                         "(re-run precompute.html first so the model references have them too)")
     ap.add_argument("files", nargs="*", help="participant data files")
     a = ap.parse_args()
+    P["phases"], P["world"] = a.phases, a.world
 
     tel = {}
     mpath = a.meanings or os.path.join(os.path.dirname(os.path.abspath(a.refs)), "sign_meanings.csv")
@@ -527,7 +684,7 @@ select,button{font:inherit;padding:5px 10px;border:1px solid var(--line);border-
 .head b{font-size:1rem}.tag{font-size:.8rem;padding:1px 6px;border-radius:10px;border:1px solid var(--line)}.warn{border-color:#d97706;color:#d97706}
 canvas.sk{width:200px;height:200px;background:var(--bg);border:1px solid var(--line);border-radius:6px}
 svg{width:100%;display:block;cursor:crosshair}svg.sp{height:170px}svg.ht{height:120px;margin-top:4px}
-table{border-collapse:collapse;font-size:.85rem;margin-top:4px}td,th{padding:2px 8px;border-bottom:1px solid var(--line);text-align:right}th:first-child,td:first-child{text-align:left}
+table{border-collapse:collapse;font-size:.85rem;margin-top:4px;display:block;max-width:100%;overflow-x:auto}td,th{padding:2px 8px;border-bottom:1px solid var(--line);text-align:right}th:first-child,td:first-child{text-align:left}
 .legend span{display:inline-block;margin-right:12px}.sw{display:inline-block;width:12px;height:10px;vertical-align:-1px;margin-right:4px;border-radius:2px}
 @media (max-width:700px){.card{grid-template-columns:1fr}canvas.sk{margin:0 auto}}
 </style></head><body><main>

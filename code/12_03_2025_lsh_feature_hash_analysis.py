@@ -36,36 +36,7 @@ compute_all_features = svm_module.compute_all_features
 # =============================================================================
 # FEATURE NAMES (must match compute_all_features output order)
 # =============================================================================
-FEATURE_NAMES = [
-    # Phonological features (indices 0-16)
-    'max_angle',           # 0
-    'sum_angle',           # 1
-    'max_rotation',        # 2
-    'sum_rotation',        # 3
-    'aperture_change',     # 4
-    'aperture_range',      # 5
-    'aperture_std',        # 6
-    'best_region',         # 7
-    'best_dim',            # 8
-    'best_signed_value',   # 9
-    'body_contact_frames', # 10
-    'min_body_distance',   # 11
-    'body_contact_binary', # 12
-    'hand_contact_frames', # 13
-    'min_hand_distance',   # 14
-    'hand_contact_binary', # 15
-    'straightness',        # 16
-    # Motion features (indices 17-25)
-    'mean_velocity',       # 17
-    'velocity_std',        # 18
-    'max_velocity',        # 19
-    'min_velocity',        # 20
-    'mean_acceleration',   # 21
-    'acceleration_std',    # 22
-    'max_acceleration',    # 23
-    'min_acceleration',    # 24
-    'total_path_length'    # 25
-]
+from features import FEATURE_NAMES, FEATURE_LABELS  # single source of truth (see corrections.md)
 
 
 # =============================================================================
@@ -711,15 +682,7 @@ def visualize_results(aggregated, importance_scores, config, output_path):
     top5_indices = np.argsort(importance_scores['importance_score'])[::-1][:5]
     
     # Custom label mapping for heatmap
-    label_mapping = {
-        'sum_angle': 'A2',
-        'aperture_std': 'B3',
-        'straightness': 'C4',
-        'min_body_distance': 'D2',
-        'total_path_length': 'M9',
-        'velocity_std': 'M2',
-        'hand_contact_binary': 'D6'
-    }
+    label_mapping = FEATURE_LABELS
     top5_names = [label_mapping.get(FEATURE_NAMES[i], FEATURE_NAMES[i]) for i in top5_indices]
     
     data_matrix = np.vstack([hash_contrib, disc_power]).T

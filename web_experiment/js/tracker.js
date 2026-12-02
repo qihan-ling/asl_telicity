@@ -1,6 +1,10 @@
 // tracker.js — MediaPipe Tasks Vision wrapper (PoseLandmarker + HandLandmarker).
 // processFrame(source, timestampMs) returns one frame in the asl_telicity Holistic-style format:
 //   { pose: [[x,y,z,vis] x33] | null, left_hand: [[x,y,z] x21] | null, right_hand: ... }
+// With mediapipe.saveWorld (default on), each frame also has MediaPipe's 3D world landmarks in metres:
+//   pose_world [[x,y,z] x33] (origin between the hips), left_hand_world / right_hand_world [[x,y,z] x21]
+//   (origin at the hand's centre). Axes follow the camera (x right, y down, z away), so directions from
+//   the body and the hands can be compared. Used for handshape and orientation (tools/endpoint_features.py).
 // "left"/"right" are the signer's own hands. Hands are matched to the pose wrists
 // (landmarks 15 = left wrist, 16 = right wrist), as Holistic does.
 // The source is always the *unmirrored* image (camera frames are only mirrored on screen).
@@ -161,11 +165,21 @@ async function createMediaPipeEngine(mp) {
       const handList = (hr.landmarks || []).map((h) => h.map(toFull));
       const labels = hr.handedness || hr.handednesses || [];
       const { left, right } = assignHands(handList, labels, P, W, H);
-      return {
+      const xyz = (h) => (h ? h.map((p) => [r4(p.x), r4(p.y), r4(p.z)]) : null);
+      const out = {
         pose: P ? P.map((p) => [r4(p.x), r4(p.y), r4(p.z), r4(p.visibility ?? null)]) : null,
-        left_hand: left ? left.map((p) => [r4(p.x), r4(p.y), r4(p.z)]) : null,
-        right_hand: right ? right.map((p) => [r4(p.x), r4(p.y), r4(p.z)]) : null,
+        left_hand: xyz(left),
+        right_hand: xyz(right),
       };
+      if (mp.saveWorld !== false) {
+        // world landmarks come in the same order as the image landmarks, so follow the assignment
+        const hw = hr.worldLandmarks || [];
+        const pw = pr.worldLandmarks && pr.worldLandmarks[0] ? pr.worldLandmarks[0] : null;
+        out.pose_world = P && pw ? xyz(pw) : null;
+        out.left_hand_world = left ? xyz(hw[handList.indexOf(left)]) : null;
+        out.right_hand_world = right ? xyz(hw[handList.indexOf(right)]) : null;
+      }
+      return out;
     }
     return { process, close() { lm.pose.close(); lm.hands.close(); } };
   }

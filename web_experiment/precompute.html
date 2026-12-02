@@ -17,6 +17,15 @@
   <p class="status" id="st"></p>
   <div class="log" id="log"></div>
 </main>
+<script>
+  // Opened by double-clicking (file://): browsers block the page's JavaScript modules, so nothing would happen.
+  if (location.protocol === 'file:') {
+    document.getElementById('go').disabled = true;
+    document.getElementById('st').innerHTML = '<strong>This page must be opened through a web server, not as a file.</strong><br>' +
+      'In a terminal: <code>cd</code> into the web_experiment folder, run <code>python3 -m http.server 8000</code>, ' +
+      'then open <code>http://localhost:8000/precompute.html</code>. (Or use the GitHub Pages copy after pushing.)';
+  }
+</script>
 <script type="module">
   import { CONFIG, applyUrlOverrides } from './js/config.js';
   import { ITEMS } from './js/stimuli.js';

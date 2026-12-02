@@ -31,17 +31,7 @@ spec.loader.exec_module(svm_module)
 load_holistic_landmarks = svm_module.load_holistic_landmarks
 compute_all_features = svm_module.compute_all_features
 
-FEATURE_NAMES = [
-    'max_angle', 'sum_angle', 'max_rotation', 'sum_rotation',
-    'aperture_change', 'aperture_range', 'aperture_std',
-    'best_region', 'best_dim', 'best_signed_value',
-    'body_contact_frames', 'min_body_distance', 'body_contact_binary',
-    'hand_contact_frames', 'min_hand_distance', 'hand_contact_binary',
-    'straightness',
-    'mean_velocity', 'velocity_std', 'max_velocity', 'min_velocity',
-    'mean_acceleration', 'acceleration_std', 'max_acceleration', 
-    'min_acceleration', 'total_path_length'
-]
+from features import FEATURE_NAMES, FEATURE_LABELS  # single source of truth (see corrections.md)
 
 
 def create_svm_lsh_comparison(X_features, y_labels, output_path):

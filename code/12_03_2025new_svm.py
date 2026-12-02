@@ -1,4 +1,6 @@
 # This script is generated with the asistance of AI
+# Features come from features.py; see corrections.md for the fixes made on 2026-12-02.
+# Usage: python 12_03_2025new_svm.py [--data_dir DIR] [--out_dir DIR] [--aspect W/H]
 import itertools
 from sklearn.inspection import permutation_importance
 from statsmodels.multivariate.manova import MANOVA
@@ -22,7 +24,7 @@ def load_holistic_landmarks(data_dir):
     Labels are inferred from filenames: telic_*.pkl → label 'telic', atelic_*.pkl → label 'atelic'.
     """
     X, y, filenames = [], [], []
-    for file in os.listdir(data_dir):
+    for file in sorted(os.listdir(data_dir)):
         if file.endswith(".pkl"):
             file_path = os.path.join(data_dir, file)
             with open(file_path, 'rb') as f:
@@ -41,519 +43,10 @@ def load_holistic_landmarks(data_dir):
     return X, np.array(y), filenames
 
 
-def normalize_landmarks(landmarks_sequence):
-    """
-    Normalize coordinates relative to torso size to make measurements scale-invariant.
+from features import (FEATURE_NAMES, FEATURE_LABELS, FEATURE_GROUP_NAMES, idx as feature_idx,
+                      compute_all_features, torso_size)
+import features as feature_module
 
-
-    landmarks_sequence: list of dicts with keys 'pose', 'left_hand', 'right_hand'
-    Returns: normalized landmarks_sequence
-    """
-    LEFT_SHOULDER = 11
-    RIGHT_SHOULDER = 12
-    LEFT_HIP = 23
-    RIGHT_HIP = 24
-
-    normalized_sequence = []
-
-    for frame in landmarks_sequence:
-        normalized_frame = {
-            'pose': None,
-            'left_hand': None,
-            'right_hand': None
-        }
-
-        if frame['pose'] is not None:
-            pose = frame['pose'].copy()
-
-            # Calculate torso size (shoulder width + torso height averaged)
-            left_shoulder = pose[LEFT_SHOULDER, :3]
-            right_shoulder = pose[RIGHT_SHOULDER, :3]
-            left_hip = pose[LEFT_HIP, :3]
-            right_hip = pose[RIGHT_HIP, :3]
-
-            shoulder_width = np.linalg.norm(right_shoulder - left_shoulder)
-            torso_height = np.linalg.norm(
-                (left_shoulder + right_shoulder) / 2 - (left_hip + right_hip) / 2)
-            torso_size = (shoulder_width + torso_height) / 2
-
-            # Normalize pose coordinates
-            if torso_size > 1e-6:  # Avoid division by zero
-                pose[:, :3] = pose[:, :3] / torso_size
-
-            normalized_frame['pose'] = pose
-
-        # Hands are already in relative coordinates (0-1 range) from MediaPipe
-        # But we can normalize them relative to torso for consistency
-        if frame['left_hand'] is not None and frame['pose'] is not None:
-            normalized_frame['left_hand'] = frame['left_hand'].copy()
-            if torso_size > 1e-6:
-                normalized_frame['left_hand'] = normalized_frame['left_hand'] / torso_size
-
-        if frame['right_hand'] is not None and frame['pose'] is not None:
-            normalized_frame['right_hand'] = frame['right_hand'].copy()
-            if torso_size > 1e-6:
-                normalized_frame['right_hand'] = normalized_frame['right_hand'] / torso_size
-
-        normalized_sequence.append(normalized_frame)
-
-    return normalized_sequence
-
-
-def compute_phonological_features(landmarks_sequence):
-    """
-    Compute phonological features from MediaPipe Holistic landmarks.
-    landmarks_sequence: list of dicts with keys 'pose', 'left_hand', 'right_hand'
-
-
-    Returns: numpy array of phonological features
-    """
-    # First normalize the landmarks
-    landmarks_sequence = normalize_landmarks(landmarks_sequence)
-
-    # MediaPipe Hand landmark indices
-    WRIST = 0
-    THUMB_TIP = 4
-    INDEX_TIP = 8
-    MIDDLE_TIP = 12
-    RING_TIP = 16
-    PINKY_TIP = 20
-
-    # MediaPipe Pose landmark indices
-    NOSE = 0
-    LEFT_SHOULDER = 11
-    RIGHT_SHOULDER = 12
-    LEFT_HIP = 23
-    RIGHT_HIP = 24
-    RIGHT_WRIST = 16
-    LEFT_WRIST = 15
-
-    # Determine dominant hand (which appears more often)
-    right_hand_frames = sum(
-        1 for f in landmarks_sequence if f['right_hand'] is not None)
-    left_hand_frames = sum(
-        1 for f in landmarks_sequence if f['left_hand'] is not None)
-
-    if right_hand_frames == 0 and left_hand_frames == 0:
-        return np.zeros(15)  # No hand detected (updated feature count)
-
-    hand_key = 'right_hand' if right_hand_frames >= left_hand_frames else 'left_hand'
-    wrist_idx = RIGHT_WRIST if hand_key == 'right_hand' else LEFT_WRIST
-
-    # Filter frames where hand is detected
-    hand_frames = [f[hand_key]
-                   for f in landmarks_sequence if f[hand_key] is not None]
-    pose_frames = [f['pose']
-                   for f in landmarks_sequence if f['pose'] is not None]
-
-    if len(hand_frames) < 2 or len(pose_frames) < 2:
-        return np.zeros(15)  # Not enough data
-
-    # Convert to numpy arrays
-    hand_frames = np.array(hand_frames)
-    pose_frames = np.array(pose_frames)
-    # --- 1. ORIENTATION CHANGE (Extension, Flexion, Pronation, Supination) ---
-
-    # Landmarks for wrist and elbow
-    WRIST = 0
-    ELBOW = 6   # For right hand: 14, adjust if using pose not hand
-    # If using holistic pose: LEFT_ELBOW = 13, RIGHT_ELBOW = 14
-    # Use correct one depending on left/right hand detection:
-    ELBOW = 14 if hand_key == 'right_hand' else 13
-
-    # Hand base joints
-    INDEX_BASE = 5   # MCP joint
-    PINKY_BASE = 17
-
-    # Extract orientation-relevant vectors for each hand frame
-    palm_normals = []
-    forearm_dirs = []   # from elbow to wrist
-
-    # We need corresponding pose frames to extract elbow location
-    pose_for_hand = [
-        f['pose'] for f in landmarks_sequence if f['pose'] is not None and f[hand_key] is not None
-    ]
-
-    hand_frames_sync = [
-        f[hand_key] for f in landmarks_sequence if f['pose'] is not None and f[hand_key] is not None
-    ]
-
-    def safe_unit(v):
-        n = np.linalg.norm(v)
-        return v / (n + 1e-8)
-
-    def compute_palm_normal(hand):
-        """Return the unit normal vector of the palm plane."""
-        v1 = hand[INDEX_BASE] - hand[WRIST]
-        v2 = hand[PINKY_BASE] - hand[WRIST]
-        normal = np.cross(v1, v2)
-        return safe_unit(normal)
-
-    for hand, pose in zip(hand_frames_sync, pose_for_hand):
-        wrist_pos = pose[WRIST, :3]
-        elbow_pos = pose[ELBOW, :3]
-
-        forearm_vec = wrist_pos - elbow_pos
-        forearm_dir = safe_unit(forearm_vec)
-
-        palm_normal = compute_palm_normal(hand)
-
-        palm_normals.append(palm_normal)
-        forearm_dirs.append(forearm_dir)
-
-    palm_normals = np.array(palm_normals)
-    forearm_dirs = np.array(forearm_dirs)
-
-    def angle_between(v1, v2):
-        """Unsigned angle between two vectors in degrees."""
-        dot = np.clip(np.dot(v1, v2), -1.0, 1.0)
-        return np.degrees(np.arccos(dot))
-
-    def project_onto_plane(v, normal):
-        """Remove the component of v along normal."""
-        return v - np.dot(v, normal) * normal
-
-    def signed_rotation_around_axis(N, N0, F):
-        """
-        Signed pronation/supination:
-        rotation of palm normal N around forearm axis F,
-        relative to reference normal N0.
-        """
-        # project onto plane perpendicular to F
-        Np = project_onto_plane(N,  F)
-        N0p = project_onto_plane(N0, F)
-
-        # normalize projections
-        Np /= np.linalg.norm(Np)
-        N0p /= np.linalg.norm(N0p)
-
-        # unsigned rotation magnitude
-        ang = angle_between(Np, N0p)
-
-        # determine sign (direction of twist)
-        sign = np.sign(np.dot(F, np.cross(N0p, Np)))
-        return ang * sign
-
-    def extract_orientation_features(palm_normals, forearm_dirs):
-        # -------------------------------------------------------------
-        # 1. Establish reference palm normal (for pronation/supination)
-        #    The reference is defined relative to the starting forearm.
-        #    We project first palm normal into plane perpendicular to forearm,
-        #    so twist = 0 at frame 0.
-        # -------------------------------------------------------------
-        f0 = forearm_dirs[0]
-        pn0 = palm_normals[0]
-
-        # Remove forearm component to get perpendicular palm normal direction
-        pn0_proj = pn0 - np.dot(pn0, f0) * f0
-        if np.linalg.norm(pn0_proj) < 1e-6:
-            # fallback if projection degenerates
-            pn0_proj = np.array([1.0, 0.0, 0.0])
-
-        ref_palm_normal = pn0_proj / np.linalg.norm(pn0_proj)
-
-        angle_values = []
-        rotation_values = []
-
-        for N, F in zip(palm_normals, forearm_dirs):
-
-            # ----- flexion/extension angle (unsigned) -----
-            angle = angle_between(N, F)
-            angle_values.append(angle)
-
-            # ----- pronation/supination twist (signed) -----
-            rotation = signed_rotation_around_axis(N, ref_palm_normal, F)
-            # "either direction" → use magnitude
-            rotation_values.append(abs(rotation))
-
-        # compute the four required features
-        max_angle = np.max(angle_values)
-        sum_angle = np.sum(angle_values)
-
-        max_rotation = np.max(rotation_values)
-        sum_rotation = np.sum(rotation_values)
-
-        return max_angle, sum_angle, max_rotation, sum_rotation
-
-    max_angle, sum_angle, max_rotation, sum_rotation = extract_orientation_features(
-        palm_normals, forearm_dirs)
-
-    # --- 2. APERTURE CHANGE ---
-    # Mean pairwise distance between fingertips
-    fingertips = [THUMB_TIP, INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP]
-
-    def get_aperture(hand):
-        distances = []
-        for i in range(len(fingertips)):
-            for j in range(i+1, len(fingertips)):
-                dist = np.linalg.norm(
-                    hand[fingertips[i]] - hand[fingertips[j]])
-                distances.append(dist)
-        return np.mean(distances)
-
-    apertures = np.array([get_aperture(hand) for hand in hand_frames])
-    aperture_change = abs(apertures[-1] - apertures[0])
-    aperture_range = np.max(apertures) - np.min(apertures)
-    aperture_std = np.std(apertures)
-
-    # --- 3. Setting CHANGE ---
-
-    # Regions you want to track
-    FOCUS_REGIONS = ["above_head", "head", "torso", "below_torso"]
-    DIMENSIONS = ["side", "vertical", "depth"]
-
-    nose_y = np.mean(pose_frames[:, NOSE, 1])
-    shoulder_y = np.mean(
-        pose_frames[:, LEFT_SHOULDER, 1] + pose_frames[:, RIGHT_SHOULDER, 1] / 2)
-    hip_y = np.mean((pose_frames[:, LEFT_HIP, 1] +
-                     pose_frames[:, RIGHT_HIP, 1]) / 2)
-
-    def compute_signed_change(positions):
-        """
-        Compute signed movement change along each axis for one body region.
-        Movements in opposite directions cancel out.
-        positions: (T×3) XYZ coordinates over time.
-        Returns a dict mapping dimension → signed sum.
-        """
-        if positions.size <= 0:
-            return None
-        # print(positions.shape)
-        xs = positions[:, 0]   # left ↔ right
-        ys = positions[:, 1]   # down ↔ up
-        zs = positions[:, 2]   # toward ↔ away from body
-
-        dx = np.diff(xs)
-        dy = np.diff(ys)
-        dz = np.diff(zs)
-
-        # Sum, not abs sum — signed sum allows cancellation
-        return {
-            "side":     np.sum(dx),
-            "vertical": np.sum(dy),
-            "depth":    np.sum(dz),
-        }
-
-    def extract_setting_changes(regions):
-        """
-        INPUT:
-           regions: dict mapping region_name → (T×3 array)
-                    Only the regions in FOCUS_REGIONS are considered.
-
-        OUTPUT:
-           np.array of shape (8,) with layout:
-                 [4 one-hot for regions,
-                 3 one-hot for dimensions,
-                 1 signed numeric change]
-
-           The chosen region is the one with the largest |signed change|
-           across all regions and dimensions.
-        """
-
-        best_region = None
-        best_dim = None
-        best_signed_value = 0.0
-        best_strength = -np.inf  # strength = abs(signed change)
-
-        for region_name in FOCUS_REGIONS:
-            pos = regions.get(region_name)
-            if pos is None:
-                continue
-
-            signed_vals = compute_signed_change(pos)
-            if signed_vals is None:
-                continue
-            else:
-                for dim in DIMENSIONS:
-                    signed_val = signed_vals[dim]
-                    strength = abs(signed_val)
-
-                    if strength > best_strength:
-                        best_strength = strength
-                        best_signed_value = signed_val
-                        best_region = region_name
-                        best_dim = dim
-
-        # Create final 8-dim feature vector
-        # vec = np.zeros(8, dtype=float)
-
-        if best_region is not None:
-            # vec[FOCUS_REGIONS.index(best_region)] = 1.0
-            best_region = FOCUS_REGIONS.index(best_region)
-
-        if best_dim is not None:
-            # vec[4 + DIMENSIONS.index(best_dim)] = 1.0
-            best_dim = DIMENSIONS.index(best_dim)
-
-        # final slot = signed change value (positive or negative)
-        # vec[7] = best_signed_value
-
-        return best_region, best_dim, best_signed_value
-
-    def classify_region(wrist_y):
-        # Thresholds adjusted for normalized coordinates
-        if wrist_y < nose_y - 0.1:  # above head
-            return "above_head"
-        elif wrist_y < shoulder_y:  # head region
-            return "head"
-        elif wrist_y < hip_y:  # torso
-            return "torso"
-        else:  # lower region
-            return "below_torso"
-
-    regions = {'above_head': [], 'head': [], 'torso': [], 'below_torso': []}
-    for frame in pose_frames:
-        wrist = frame[wrist_idx, :3]
-        wrist_y = wrist[1]
-        region = classify_region(wrist_y)
-        # TODO: how to account for the gap of moving from one region to another
-        regions[region].append(wrist)
-        # Note: for regions: some keys may have empty list values
-    for region in regions:
-        regions[region] = np.asarray(regions[region])
-    best_region, best_dim, best_signed_value = extract_setting_changes(regions)
-
-    # --- 4. CONTACT DETECTION ---
-    # A. Hand-to-body contact
-    body_landmarks = [NOSE, LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_HIP, RIGHT_HIP]
-    # Threshold adjusted for normalized coordinates (relative to torso size)
-    body_contact_threshold = 0.25
-
-    body_contact_frames = 0
-    min_body_distance = float('inf')
-    body_contact_binary = 0
-
-    for frame in pose_frames:
-        wrist_pos = frame[wrist_idx, :3]  # x, y, z
-        for body_idx in body_landmarks:
-            body_pos = frame[body_idx, :3]
-            distance = np.linalg.norm(wrist_pos - body_pos)
-            min_body_distance = min(min_body_distance, distance)
-
-            if distance < body_contact_threshold:
-                body_contact_frames += 1
-                body_contact_binary = 1
-
-    # B. Hand-to-hand contact
-    hand_contact_threshold = 0.20  # adjusted for normalized coordinates
-    hand_contact_frames = 0
-    min_hand_distance = float('inf')
-    hand_contact_binary = 0
-
-    # Get frames where both hands are detected
-    both_hands_frames = [
-        (f['left_hand'], f['right_hand'])
-        for f in landmarks_sequence
-        if f['left_hand'] is not None and f['right_hand'] is not None
-    ]
-
-    if len(both_hands_frames) > 0:
-        for left_hand, right_hand in both_hands_frames:
-            frame_min_dist = float('inf')
-            for left_lm in left_hand:
-                for right_lm in right_hand:
-                    distance = np.linalg.norm(left_lm - right_lm)
-                    if np.isfinite(distance):
-                        frame_min_dist = min(frame_min_dist, distance)
-                        min_hand_distance = min(min_hand_distance, distance)
-
-            if frame_min_dist < hand_contact_threshold:
-                hand_contact_frames += 1
-                hand_contact_binary = 1
-
-    else:
-        min_hand_distance = 10.0
-
-    if not np.isfinite(min_hand_distance):
-        min_hand_distance = 10.0
-
-    # --- ADDITIONAL SPATIAL FEATURES ---
-    # Path length and displacement of hand
-    wrist_trajectory = pose_frames[:, wrist_idx, :3]
-    path_length = np.sum(np.linalg.norm(
-        np.diff(wrist_trajectory, axis=0), axis=1))
-    displacement = np.linalg.norm(wrist_trajectory[-1] - wrist_trajectory[0])
-    straightness = displacement / (path_length + 1e-8)
-
-    # Compile feature vector
-    features = np.array([
-        max_angle,
-        sum_angle,
-        max_rotation,
-        sum_rotation,
-        aperture_change,
-        aperture_range,
-        aperture_std,
-        best_region,
-        best_dim,
-        best_signed_value,
-        body_contact_frames,
-        min_body_distance,
-        body_contact_binary,
-        hand_contact_frames,
-        min_hand_distance,
-        hand_contact_binary,
-        straightness
-    ])
-
-    return features
-
-
-def compute_motion_features(landmarks_sequence):
-    """
-    Compute motion features (velocity, acceleration) from pose landmarks.
-    landmarks_sequence: list of dicts with keys 'pose', 'left_hand', 'right_hand'
-
-
-    Returns: numpy array of motion features
-    """
-    # Normalize first
-    landmarks_sequence = normalize_landmarks(landmarks_sequence)
-
-    # Extract pose coordinates across frames
-    pose_frames = [f['pose'][:, :3]
-                   for f in landmarks_sequence if f['pose'] is not None]
-
-    if len(pose_frames) < 3:
-        return np.zeros(9)  # fallback (matches actual feature count)
-
-    pose_frames = np.array(pose_frames)  # shape: (frames, 33, 3)
-
-    # Compute velocities and accelerations
-    velocities = np.diff(pose_frames, axis=0)  # shape: (frames-1, 33, 3)
-    accelerations = np.diff(velocities, axis=0)  # shape: (frames-2, 33, 3)
-
-    # Flatten to get overall body motion
-    velocity_norms = np.linalg.norm(
-        velocities.reshape(velocities.shape[0], -1), axis=1)
-    acceleration_norms = np.linalg.norm(
-        accelerations.reshape(accelerations.shape[0], -1), axis=1)
-
-    features = np.array([
-        np.mean(velocity_norms),      # 0: mean velocity
-        np.std(velocity_norms),       # 1: velocity variability
-        np.max(velocity_norms),       # 2: peak velocity
-        np.min(velocity_norms),       # 3: minimum velocity
-        np.mean(acceleration_norms),  # 4: mean acceleration
-        np.std(acceleration_norms),   # 5: acceleration variability
-        np.max(acceleration_norms),   # 6: peak acceleration
-        np.min(acceleration_norms),   # 7: minimum acceleration
-        np.sum(velocity_norms),       # 8: total path length (velocity sum)
-    ])
-
-    return features
-
-
-def compute_all_features(landmarks_sequence):
-    """
-    Compute both phonological and motion features.
-    Returns: combined feature vector
-    """
-    phono_features = compute_phonological_features(landmarks_sequence)
-    motion_features = compute_motion_features(landmarks_sequence)
-
-    # Combine features
-    all_features = np.concatenate([phono_features, motion_features])
-    return all_features
 
 
 def visualize_features(X_features, y, feature_names):
@@ -585,7 +78,7 @@ def visualize_features(X_features, y, feature_names):
 
     plt.tight_layout()
     plt.savefig('new_feature_distributions.png', dpi=150, bbox_inches='tight')
-    print("Saved feature distributions to 'feature_distributions.png'")
+    print("Saved feature distributions to 'new_feature_distributions.png'")
     plt.close()
 
 
@@ -643,7 +136,7 @@ def analyze_feature_importance(feature_weights, feature_names):
     plt.title('Feature Importance for Telicity Detection')
     plt.tight_layout()
     plt.savefig('new_feature_importance.png', dpi=150, bbox_inches='tight')
-    print("\nSaved feature importance plot to 'feature_importance.png'")
+    print("\nSaved feature importance plot to 'new_feature_importance.png'")
     plt.close()
 
 
@@ -703,6 +196,18 @@ def diagnose_invalid_features(X, y, filenames):
 # 0. STANDARDIZATION
 # ===================================================================
 
+def _fdr(p, alpha=0.05):
+    """Benjamini-Hochberg over the defined (finite) p-values only. Returns (reject, p_corrected);
+    undefined tests get p_corrected = NaN and reject = False."""
+    p = np.asarray(p, dtype=float)
+    ok = np.isfinite(p)
+    p_corr = np.full(len(p), np.nan)
+    reject = np.zeros(len(p), dtype=bool)
+    if ok.any():
+        reject[ok], p_corr[ok], _, _ = multipletests(p[ok], alpha=alpha, method='fdr_bh')
+    return reject, p_corr
+
+
 def standardize_features(X):
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)
@@ -713,71 +218,47 @@ def standardize_features(X):
 # 1. LOGISTIC REGRESSION LIKELIHOOD-RATIO TEST
 # ===================================================================
 
-def likelihood_ratio_test(X, y):
-    """
-    Perform likelihood ratio test comparing full model to null (intercept-only) model.
-    
-    Parameters:
-    -----------
-    X : array-like, shape (n_samples, n_features)
-        Feature matrix (should be numeric, scaled)
-    y : array-like, shape (n_samples,)
-        Binary labels (should be numeric: 0/1)
-    
-    Returns:
-    --------
-    p_value : float
-    lr_stat : float (likelihood ratio statistic)
-    df : int (degrees of freedom = number of features)
-    """
+def _logit_llf(X, y):
+    """Log-likelihood of an UNPENALIZED logistic regression (intercept added). NaN if it fails
+    (e.g. perfect separation), so a failed fit is reported instead of silently replaced."""
     import warnings
-    
+    Xc = sm.add_constant(np.asarray(X), has_constant="add") if X is not None else np.ones((len(y), 1))
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore")
+        for method in ("newton", "bfgs", "nm"):
+            try:
+                res = sm.Logit(y, Xc).fit(disp=False, method=method, maxiter=2000)
+                if np.isfinite(res.llf):
+                    return res.llf
+            except Exception:
+                continue
+    return np.nan
+
+
+def likelihood_ratio_test(X, y, X_reduced=None):
+    """
+    Likelihood-ratio test of a full logistic model (intercept + X) against a nested reduced model
+    (intercept + X_reduced; intercept only if X_reduced is None). Both fits are unpenalized MLE, so
+    2*(llf_full - llf_reduced) is chi-square with df = (#columns of X) - (#columns of X_reduced).
+
+    Returns: p_value, lr_stat, df   (p_value is NaN if a fit failed, e.g. perfect separation)
+    """
     X = np.asarray(X)
     y = np.asarray(y)
-    
-    # Ensure y is numeric (0/1)
-    if y.dtype.kind in ['U', 'S', 'O']:  # string types
-        le = LabelEncoder()
-        y = le.fit_transform(y)
+    if y.dtype.kind in ['U', 'S', 'O']:
+        y = LabelEncoder().fit_transform(y)
 
-    # Suppress Hessian inversion warnings - we only need log-likelihood, not standard errors
-    with warnings.catch_warnings():
-        warnings.filterwarnings('ignore', category=Warning)
-        
-        # null model: intercept only
-        X_null = sm.add_constant(np.ones(len(y)))
-        try:
-            model_null = sm.Logit(y, X_null).fit(disp=False, method='bfgs', maxiter=1000)
-        except Exception:
-            try:
-                model_null = sm.Logit(y, X_null).fit(disp=False, method='nm', maxiter=1000)
-            except Exception:
-                model_null = sm.Logit(y, X_null).fit(disp=False)
-
-        # full model with regularization to improve numerical stability
-        X_full = sm.add_constant(X)
-        try:
-            # Try L2 regularization (Ridge) for stability
-            model_full = sm.Logit(y, X_full).fit_regularized(
-                disp=False, method='l1', alpha=0.1, maxiter=1000
-            )
-        except Exception:
-            try:
-                model_full = sm.Logit(y, X_full).fit(disp=False, method='bfgs', maxiter=1000)
-            except Exception:
-                try:
-                    model_full = sm.Logit(y, X_full).fit(disp=False, method='nm', maxiter=1000)
-                except Exception:
-                    model_full = sm.Logit(y, X_full).fit(disp=False)
-
-    lr_stat = 2 * (model_full.llf - model_null.llf)
-    # Ensure LR stat is non-negative (can be slightly negative due to numerical issues)
-    lr_stat = max(0, lr_stat)
-    
-    df = X.shape[1]  # degrees of freedom = number of features being tested
-    p_value = chi2.sf(lr_stat, df)  # survival function (1 - CDF)
-
-    return p_value, lr_stat, df
+    llf_full = _logit_llf(X, y)
+    llf_red = _logit_llf(X_reduced, y)
+    # df from matrix rank, so one-hot blocks (whose columns sum to the intercept) are not over-counted
+    rank = lambda M: np.linalg.matrix_rank(np.column_stack([np.ones(len(y))] + ([] if M is None else [np.asarray(M)])))
+    df = rank(X) - rank(X_reduced)
+    if df <= 0:
+        return np.nan, np.nan, df   # nothing to test (e.g. the feature is constant in this data)
+    if not (np.isfinite(llf_full) and np.isfinite(llf_red)):
+        return np.nan, np.nan, df
+    lr_stat = max(0.0, 2 * (llf_full - llf_red))
+    return chi2.sf(lr_stat, df), lr_stat, df
 
 
 # ===================================================================
@@ -826,8 +307,10 @@ def test_feature_interaction(X_scaled, y, idx1, idx2, feature_names=None):
     interaction = (x1 * x2).reshape(-1, 1)
 
     X_int = np.column_stack([x1, x2, interaction])
+    X_main = np.column_stack([x1, x2])
 
-    p, lr, df = likelihood_ratio_test(X_int, y)
+    # Test the interaction term only: compare against the main-effects model (df = 1)
+    p, lr, df = likelihood_ratio_test(X_int, y, X_reduced=X_main)
 
     if feature_names:
         label = f"{feature_names[idx1]}_x_{feature_names[idx2]}"
@@ -902,11 +385,7 @@ def run_full_statistical_pipeline(X, y, feature_groups, feature_names=None, mode
     
     # Apply FDR correction to single feature tests
     if len(single_feature_results) > 0:
-        _, p_corrected, _, _ = multipletests(
-            single_feature_results['p'].values, 
-            alpha=alpha, 
-            method='fdr_bh'
-        )
+        _, p_corrected = _fdr(single_feature_results['p'].values, alpha)
         single_feature_results['p_corrected'] = p_corrected
         single_feature_results['significant'] = p_corrected < alpha
 
@@ -921,11 +400,7 @@ def run_full_statistical_pipeline(X, y, feature_groups, feature_names=None, mode
     if group_results:
         group_results = pd.concat(group_results).sort_values("p")
         # Apply FDR correction
-        _, p_corrected, _, _ = multipletests(
-            group_results['p'].values,
-            alpha=alpha,
-            method='fdr_bh'
-        )
+        _, p_corrected = _fdr(group_results['p'].values, alpha)
         group_results['p_corrected'] = p_corrected
         group_results['significant'] = p_corrected < alpha
     else:
@@ -936,11 +411,7 @@ def run_full_statistical_pipeline(X, y, feature_groups, feature_names=None, mode
     interaction_results = test_all_interactions(X_scaled, y_encoded, feature_names)
     
     if len(interaction_results) > 0:
-        _, p_corrected, _, _ = multipletests(
-            interaction_results['p'].values,
-            alpha=alpha,
-            method='fdr_bh'
-        )
+        _, p_corrected = _fdr(interaction_results['p'].values, alpha)
         interaction_results['p_corrected'] = p_corrected
         interaction_results['significant'] = p_corrected < alpha
 
@@ -1077,32 +548,33 @@ def diagnose_svm_vs_stats_discrepancy(X, y, feature_names, svm_weights, stat_res
     return pd.DataFrame(results)
 
 
-def compute_permutation_importance(model, X, y, feature_names=None, n_repeats=30):
+def compute_permutation_importance(model, X, y, feature_names=None, n_repeats=30, n_splits=5):
     """
-    Compute permutation importance for a trained model.
-    
-    Returns DataFrame with importance scores and p-values.
+    Permutation importance measured on HELD-OUT folds: for each stratified CV split, a clone of the
+    model is fitted on the training part and features are permuted in the test part. Importances are
+    averaged over folds. (Measuring on the data the model was fitted to overstates importance.)
     """
-    result = permutation_importance(
-        model, X, y, 
-        n_repeats=n_repeats, 
-        random_state=42,
-        scoring='accuracy'
-    )
-    
+    from sklearn.base import clone
+    from scipy.stats import t as t_dist
+    X = np.asarray(X)
+    y = np.asarray(y)
+    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+    all_imp = []
+    for tr, te in cv.split(X, y):
+        m = clone(model).fit(X[tr], y[tr])
+        r = permutation_importance(m, X[te], y[te], n_repeats=n_repeats, random_state=42, scoring='accuracy')
+        all_imp.append(r.importances)            # (n_features, n_repeats)
+    imps = np.concatenate(all_imp, axis=1)       # (n_features, n_splits * n_repeats)
+
     importance_df = pd.DataFrame({
         'feature': feature_names if feature_names else [f'F{i}' for i in range(X.shape[1])],
-        'importance_mean': result.importances_mean,
-        'importance_std': result.importances_std,
+        'importance_mean': imps.mean(axis=1),
+        'importance_std': imps.std(axis=1),
     })
-    
-    # Compute approximate p-values (one-sided test: importance > 0)
-    # Using t-test approximation
-    from scipy.stats import t as t_dist
-    t_stats = result.importances_mean / (result.importances_std / np.sqrt(n_repeats) + 1e-10)
-    p_values = t_dist.sf(t_stats, df=n_repeats-1)  # one-sided
-    importance_df['p_value'] = p_values
-    
+    # Rough one-sided test of importance > 0 across folds (fold-level means, df = n_splits - 1)
+    fold_means = np.stack([a.mean(axis=1) for a in all_imp], axis=1)
+    se = fold_means.std(axis=1, ddof=1) / np.sqrt(n_splits) + 1e-10
+    importance_df['p_value'] = t_dist.sf(fold_means.mean(axis=1) / se, df=n_splits - 1)
     return importance_df.sort_values('importance_mean', ascending=False)
 
 
@@ -1110,9 +582,18 @@ def main():
     """
     Main pipeline for telicity detection.
     """
-    # Configuration
-    # Change this to your data directory
-    data_dir = '/Users/alisonyu/telicity_codes/asl_3nd_pkl'
+    import argparse
+    here = os.path.dirname(os.path.abspath(__file__))
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--data_dir', default=os.path.join(here, '..', 'processed_data', 'asl_3nd_pkl'))
+    ap.add_argument('--out_dir', default='.', help='where CSVs and plots are written')
+    ap.add_argument('--aspect', type=float, default=1.0,
+                    help='video width/height for aspect correction (1.0 = none, as before)')
+    args = ap.parse_args()
+    data_dir = os.path.abspath(args.data_dir)
+    os.makedirs(args.out_dir, exist_ok=True)
+    os.chdir(args.out_dir)
+    feature_module.ASPECT = args.aspect
 
     print("Loading data...")
     X, y, filenames = load_holistic_landmarks(data_dir)
@@ -1123,38 +604,10 @@ def main():
     print("\nComputing features (with normalization)...")
     X_features = np.array([compute_all_features(landmarks) for landmarks in X])
     print(f"Feature matrix shape: {X_features.shape}")
+    pd.DataFrame(X_features, columns=FEATURE_NAMES).assign(file=filenames, label=y).to_csv(
+        'feature_matrix.csv', index=False)
 
-    # Feature names (26 total: 17 phonological + 9 motion)
-    feature_names = [
-        # Phonological features (indices 0-16)
-        'max_angle',           # 0
-        'sum_angle',           # 1
-        'max_rotation',        # 2
-        'sum_rotation',        # 3
-        'aperture_change',     # 4
-        'aperture_range',      # 5
-        'aperture_std',        # 6
-        'best_region',         # 7
-        'best_dim',            # 8
-        'best_signed_value',   # 9
-        'body_contact_frames', # 10
-        'min_body_distance',   # 11
-        'body_contact_binary', # 12
-        'hand_contact_frames', # 13
-        'min_hand_distance',   # 14
-        'hand_contact_binary', # 15
-        'straightness',        # 16
-        # Motion features (indices 17-25)
-        'mean_velocity',       # 17
-        'velocity_std',        # 18
-        'max_velocity',        # 19
-        'min_velocity',        # 20
-        'mean_acceleration',   # 21
-        'acceleration_std',    # 22
-        'max_acceleration',    # 23
-        'min_acceleration',    # 24
-        'total_path_length'    # 25
-    ]
+    feature_names = list(FEATURE_NAMES)
 
     # Check for invalid features (NaN or Inf)
     invalid_mask = ~np.isfinite(X_features).all(axis=1)
@@ -1165,6 +618,7 @@ def main():
         # Remove invalid samples
         X_features = X_features[~invalid_mask]
         y = y[~invalid_mask]
+        filenames = [f for f, bad in zip(filenames, invalid_mask) if not bad]
         print(f"Proceeding with {len(X_features)} valid samples")
 
     # Visualize feature distributions
@@ -1206,7 +660,7 @@ def main():
     mw_df = pd.DataFrame(mw_results).sort_values('p_value')
     
     # Apply FDR correction
-    _, p_corrected, _, _ = multipletests(mw_df['p_value'].values, alpha=0.05, method='fdr_bh')
+    _, p_corrected = _fdr(mw_df['p_value'].values, 0.05)
     mw_df['p_corrected'] = p_corrected
     mw_df['significant'] = p_corrected < 0.05
     
@@ -1223,53 +677,20 @@ def main():
     #    and statistically problematic), use theoretically meaningful groups
     # ================================================================
 
-    feature_groups = {
-        # ===========================================
-        # MAIN GROUPS (A, B, C, D, M)
-        # ===========================================
-        
-        # A: Change of Orientation (A1-A4)
-        'A_orientation': [0, 1, 2, 3],  # max_angle, sum_angle, max_rotation, sum_rotation
-        
-        # B: Change of Aperture (B1-B3)
-        'B_aperture': [4, 5, 6],  # aperture_change, aperture_range, aperture_std
-        
-        # C: Setting Change (C1-C4)
-        'C_setting': [7, 8, 9, 16],  # best_region, best_dim, best_signed_value, straightness
-        
-        # D: Location/Contact Change (D1-D6)
-        'D_contact': [10, 11, 12, 13, 14, 15],  # body_contact_frames, min_body_distance, body_contact_binary, hand_contact_frames, min_hand_distance, hand_contact_binary
-        
-        # M: Motion Features (M1-M9)
-        'M_motion': [17, 18, 19, 20, 21, 22, 23, 24, 25],  # all motion features
-        
-        # ===========================================
-        # SUB-GROUPS (for detailed analysis)
-        # ===========================================
-        
-        # Body contact only (D1-D3)
-        'D_body_contact': [10, 11, 12],
-        
-        # Hand contact only (D4-D6)
-        'D_hand_contact': [13, 14, 15],
-        
-        # Velocity only (M1-M4)
-        'M_velocity': [17, 18, 19, 20],
-        
-        # Acceleration only (M5-M8)
-        'M_acceleration': [21, 22, 23, 24],
-        
-        # All phonological features (A+B+C+D = indices 0-16)
-        'all_phonological_ABCD': list(range(17)),
-        
-        # Combined groups
-        'AB_orientation_aperture': [0, 1, 2, 3, 4, 5, 6],
-        'CD_setting_contact': [7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-        
-        # Top features from SVM weights (will be updated dynamically)
-        'top5_svm': list(np.argsort(feature_weights)[::-1][:5]),
-        'top10_svm': list(np.argsort(feature_weights)[::-1][:10]),
-    }
+    feature_groups = {k: feature_idx(v) for k, v in FEATURE_GROUP_NAMES.items()}
+    feature_groups.update({
+        'D_body_contact': feature_idx(['body_contact_frames', 'min_body_distance', 'body_contact_binary']),
+        'D_hand_contact': feature_idx(['hand_contact_frames', 'min_hand_distance', 'hand_contact_binary']),
+        'M_velocity': feature_idx(['mean_velocity', 'velocity_std', 'max_velocity', 'min_velocity']),
+        'M_acceleration': feature_idx(['mean_acceleration', 'acceleration_std', 'max_acceleration',
+                                       'min_acceleration']),
+        'all_phonological_ABCD': feature_idx(feature_module.PHONO_NAMES),
+        'AB_orientation_aperture': feature_idx(FEATURE_GROUP_NAMES['A_orientation']
+                                               + FEATURE_GROUP_NAMES['B_aperture']),
+        'CD_setting_contact': feature_idx(FEATURE_GROUP_NAMES['C_setting'] + FEATURE_GROUP_NAMES['D_contact']),
+        # top5_svm / top10_svm removed: they were picked by SVM weights fitted on the same data
+        # they were then tested on, which makes their p-values meaningless.
+    })
 
     # ================================================================
     # 2. RUN FULL PIPELINE
@@ -1329,16 +750,7 @@ def main():
     }
     
     # Label mapping
-    label_mapping = {
-        'max_angle': 'A1', 'sum_angle': 'A2', 'max_rotation': 'A3', 'sum_rotation': 'A4',
-        'aperture_change': 'B1', 'aperture_range': 'B2', 'aperture_std': 'B3',
-        'best_region': 'C1', 'best_dim': 'C2', 'best_signed_value': 'C3', 'straightness': 'C4',
-        'body_contact_frames': 'D1', 'min_body_distance': 'D2', 'body_contact_binary': 'D3',
-        'hand_contact_frames': 'D4', 'min_hand_distance': 'D5', 'hand_contact_binary': 'D6',
-        'mean_velocity': 'M1', 'velocity_std': 'M2', 'max_velocity': 'M3', 'min_velocity': 'M4',
-        'mean_acceleration': 'M5', 'acceleration_std': 'M6', 'max_acceleration': 'M7',
-        'min_acceleration': 'M8', 'total_path_length': 'M9'
-    }
+    label_mapping = FEATURE_LABELS
     
     # Collect data
     group_names = []
@@ -1735,34 +1147,7 @@ def main():
     fig, ax = plt.subplots(figsize=(12, 8))
     
     # Custom label mapping
-    label_mapping = {
-        'max_angle': 'A1',
-        'sum_angle': 'A2',
-        'max_rotation': 'A3',
-        'sum_rotation': 'A4',
-        'aperture_change': 'B1',
-        'aperture_range': 'B2',
-        'aperture_std': 'B3',
-        'best_region': 'C1',
-        'best_dim': 'C2',
-        'best_signed_value': 'C3',
-        'straightness': 'C4',
-        'body_contact_frames': 'D1',
-        'min_body_distance': 'D2',
-        'body_contact_binary': 'D3',
-        'hand_contact_frames': 'D4',
-        'min_hand_distance': 'D5',
-        'hand_contact_binary': 'D6',
-        'mean_velocity': 'M1',
-        'velocity_std': 'M2',
-        'max_velocity': 'M3',
-        'min_velocity': 'M4',
-        'mean_acceleration': 'M5',
-        'acceleration_std': 'M6',
-        'max_acceleration': 'M7',
-        'min_acceleration': 'M8',
-        'total_path_length': 'M9'
-    }
+    label_mapping = FEATURE_LABELS
     
     # Filter to features with non-zero scores
     nonzero_features = [(f, s) for f, s in sorted_features if s > 0]
@@ -1778,7 +1163,7 @@ def main():
         interaction_counts.append(n_interactions)
     
     # Normalize interaction counts for colormap
-    max_interactions = max(interaction_counts) if max(interaction_counts) > 0 else 1
+    max_interactions = max(interaction_counts, default=0) or 1
     normalized_counts = [c / max_interactions for c in interaction_counts]
     
     # Color by interaction count (more interactions = warmer color)

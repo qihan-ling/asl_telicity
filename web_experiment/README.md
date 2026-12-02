@@ -133,6 +133,11 @@ the full config, and for each trial:
 
 Each frame has the same structure as `processed_data/asl_pkl`:
 `{t, pose: [[x,y,z,visibility]×33], left_hand: [[x,y,z]×21] | null, right_hand: … }`.
+Since Dec 2026 (`mediapipe.saveWorld`, on by default) each frame also has MediaPipe's 3D world landmarks in metres:
+`pose_world: [[x,y,z]×33]` (origin between the hips) and `left_hand_world` / `right_hand_world: [[x,y,z]×21]`
+(origin at the hand's centre). This roughly doubles the data-file size. `tools/endpoint_features.py --world auto`
+uses them for handshape and orientation; re-run precompute.html so `data/references.json` has them too.
+
 Coordinates are normalized to the **unmirrored** camera image. Left and right are the signer's own
 hands, matched to pose wrists 15 and 16, as Holistic does.
 

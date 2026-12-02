@@ -24,7 +24,8 @@ def _arr(a, ncol):
 def trial_to_holistic(trial):
     """Frames of the submitted attempt as a list of dicts with numpy arrays (asl_telicity format)."""
     return [
-        {"pose": _arr(f["pose"], 4), "left_hand": _arr(f["left_hand"], 3), "right_hand": _arr(f["right_hand"], 3), "t_ms": f["t"]}
+        {"pose": _arr(f["pose"], 4), "left_hand": _arr(f["left_hand"], 3), "right_hand": _arr(f["right_hand"], 3), "t_ms": f["t"],
+         **{k: _arr(f.get(k), 3) for k in ("pose_world", "left_hand_world", "right_hand_world") if k in f}}
         for f in trial["recording"]["frames"]
     ]
 
